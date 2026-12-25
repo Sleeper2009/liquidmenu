@@ -1,0 +1,86 @@
+name: Build LiquidMenu
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+# .deb đăng vào mục Releases (tag "build"): không tính vào hạn mức lưu trữ Artifacts
+permissions:
+  contents: write
+
+concurrency:
+  group: build-release
+  cancel-in-progress: true
+
+env:
+  THEOS: ${{ github.workspace }}/theos
+
+jobs:
+  prepare:
+    name: Chuẩn bị mục Releases
+    runs-on: ubuntu-latest
+    steps:
+    - name: Tạo lại release "build" (xoá gói của lần build trước)
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+      run: |
+        gh release delete build --yes --cleanup-tag || true
+        gh release create build --prerelease --target "$GITHUB_SHA" \
+          --title "Bản build mới nhất (#$GITHUB_RUN_NUMBER)" --notes "Commit $GITHUB_SHA"
+
+  build:
+    needs: prepare
+    name: Build ${{ matrix.scheme }}
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - scheme: rootless
+            theos_repo: https://github.com/theos/theos.git
+            cflags: ""
+          - scheme: roothide
+            theos_repo: https://github.com/roothide/theos.git
+            cflags: "-DVI_ROOTHIDE"
+          - scheme: rootful
+            theos_repo: https://github.com/theos/theos.git
+            cflags: "-DVI_ROOTFUL"
+
+    steps:
+    - name: Checkout Repository
+      uses: actions/checkout@v4
+
+    - name: Install Build Dependencies
+      run: brew install ldid xz make
+
+    - name: Setup Theos with iOS SDKs
+      run: |
+        git clone --recursive --depth 1 "${{ matrix.theos_repo }}" "$THEOS"
+        mkdir -p "$THEOS/sdks"
+        git clone --depth 1 https://github.com/theos/sdks.git /tmp/theos-sdks
+        mv /tmp/theos-sdks/iPhoneOS*.sdk "$THEOS/sdks/"
+
+    - name: Set architecture for rootful
+      if: matrix.scheme == 'rootful'
+      run: |
+        sed -i '' 's/^Architecture:.*/Architecture: iphoneos-arm/' control
+
+    - name: Compile and Package
+      env:
+        ADDITIONAL_CFLAGS: ${{ matrix.cflags }}
+      run: |
+        export PATH="$(brew --prefix make)/libexec/gnubin:$THEOS/bin:$PATH"
+        make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=${{ matrix.scheme != 'rootful' && matrix.scheme || '' }}
+
+    - name: Đăng lên Releases
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+      run: |
+        for i in 1 2 3 4 5; do
+          gh release upload build packages/*.deb --clobber && exit 0
+          echo "Tải lên lỗi, thử lại ($i)"; sleep 10
+        done
+        exit 1
